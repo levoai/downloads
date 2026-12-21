@@ -1,0 +1,89 @@
+name: Levo DAST scan
+
+# Save this file as .github/workflows/levo-dast-scan.yml in your repository.
+# Setup guide: https://docs.levo.ai/secure/dast/cicd-integration/github-actions
+#
+# Before the first run:
+#   1. Add three repository secrets: LEVOAI_AUTH_KEY, LEVOAI_ORG_ID, LEVOAI_ENV_ID.
+#   2. Set DEFAULT_TARGET_URL below to the app you want to scan.
+
+env:
+  # Scanned on pull requests and on the schedule. Use staging, not production.
+  DEFAULT_TARGET_URL: https://staging.example.com
+
+on:
+  # A DAST scan takes several minutes. Narrow this with `paths:` or `branches:`
+  # if you do not want it on every pull request.
+  pull_request:
+  schedule:
+    - cron: '0 2 * * 1' # Mondays 02:00 UTC
+  workflow_dispatch:
+    inputs:
+      target-url:
+        description: 'URL to scan (leave empty to use DEFAULT_TARGET_URL)'
+        required: false
+      fail-on-severity:
+        description: 'Fail the build at this severity or higher (critical, high, medium, none)'
+        required: false
+        default: 'critical'
+
+# A new push to the same branch cancels the scan still running for the old one.
+concurrency:
+  group: levo-dast-scan-${{ github.ref }}
+  cancel-in-progress: true
+
+# pull-requests: write lets the action post its findings summary on the pull request.
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  dast:
+    # Replace with your self-hosted runner label if the target is not reachable
+    # from GitHub-hosted runners (for example a staging app behind a VPN).
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      # Add `actions/checkout` before this step if you use `config-file` below.
+      - name: Run Levo DAST scan
+        id: scan
+        uses: levoai/actions/dast-scan@v2
+        with:
+          target-url: ${{ github.event.inputs['target-url'] || env.DEFAULT_TARGET_URL }}
+          authorization-key: ${{ secrets.LEVOAI_AUTH_KEY }}
+          organization-id: ${{ secrets.LEVOAI_ORG_ID }}
+          # Without env-id the scan runs but its findings are not sent to Levo.
+          env-id: ${{ secrets.LEVOAI_ENV_ID }}
+          scan-depth: smart
+          output-format: json
+          fail-on-severity: ${{ github.event.inputs['fail-on-severity'] || 'critical' }}
+          timeout: '1800'
+          # config-file: levo-dast.yml
+
+      - name: Upload scan report
+        if: always() && steps.scan.outputs.scan-report != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: levo-dast-report
+          path: ${{ steps.scan.outputs.scan-report }}
+          retention-days: 14
+          if-no-files-found: warn
+
+      # fail-on-severity only counts findings. A scan that never reached the app
+      # (wrong URL, app down, runner blocked) finds nothing and would pass, so fail
+      # on the report's own outcome as well. A scan that stops at its time limit is
+      # normal and not a failure.
+      - name: Fail if the scan did not cover the target
+        if: always() && steps.scan.outputs.scan-report != ''
+        env:
+          REPORT: ${{ steps.scan.outputs.scan-report }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          stop = json.load(open(os.environ["REPORT"])).get("stop_summary") or {}
+          outcome = stop.get("outcome")
+          if outcome in ("unreachable", "crawl_error", "failed"):
+              print(f"::error::Scan did not cover the target (outcome={outcome}): {stop.get('message')}")
+              sys.exit(1)
+          print(f"Scan outcome: {outcome}")
+          PY
