@@ -1,0 +1,135 @@
+# Levo DAST scan for Harness CI that signs in to your app first (form login).
+#
+# Paste this into a pipeline's YAML editor. It uses the Harness pipeline format
+# whose stages contain `steps:` with `run:` entries.
+# Setup guide: https://docs.levo.ai/secure/dast/cicd-integration/harness
+#
+# Before the first run, add a project text secret named levo_auth_key that holds
+# a Levo CLI authorization key, and one named levo_target_password that holds the
+# password of the account the scan signs in with. Use a dedicated test account.
+#
+# Scan only applications you are authorised to test.
+pipeline:
+  inputs:
+    execution_mode:
+      type: string
+      default: "agent"
+      enum: [agent, levo]
+    target_url:
+      type: string
+      required: true
+    login_url:
+      type: string
+      required: true
+    target_username:
+      type: string
+      required: true
+    levo_org_id:
+      type: string
+      required: true
+    levo_env_id:
+      type: string
+      required: true
+    levo_base_url:
+      type: string
+      default: "https://api.levo.ai"
+    levo_satellite_url:
+      type: string
+      default: "https://satellite.levo.ai"
+    fail_severity:
+      type: string
+      default: "critical"
+      enum: [none, low, medium, high, critical]
+    scan_timeout_seconds:
+      type: string
+      default: "1800"
+  stages:
+    - name: DAST
+      id: DAST
+      # Harness ends a stage after 30 minutes by default, which is shorter than a full scan.
+      timeout: 2h
+      runtime: cloud
+      platform:
+        os: linux
+        arch: amd64
+      clone:
+        enabled: false
+      steps:
+        - name: Levo DAST scan
+          id: levo_dast_scan
+          timeout: 2h
+          run:
+            shell: bash
+            container:
+              image: levoai/levoai-shadownet:stable
+            env:
+              EXECUTION_MODE: <+inputs.execution_mode>
+              TARGET_URL: <+inputs.target_url>
+              LOGIN_URL: <+inputs.login_url>
+              LEVOAI_USERNAME: <+inputs.target_username>
+              LEVOAI_PASSWORD: <+secrets.getValue("levo_target_password")>
+              FAIL_SEVERITY: <+inputs.fail_severity>
+              SCAN_TIMEOUT: <+inputs.scan_timeout_seconds>
+              LEVOAI_ORG_ID: <+inputs.levo_org_id>
+              LEVOAI_ENV_ID: <+inputs.levo_env_id>
+              LEVOAI_BASE_URL: <+inputs.levo_base_url>
+              LEVOAI_SATELLITE_URL: <+inputs.levo_satellite_url>
+              LEVOAI_AUTH_KEY: <+secrets.getValue("levo_auth_key")>
+              # Wide enough that log lines the script greps are not wrapped.
+              COLUMNS: "200"
+            script: |
+                            set -o pipefail
+                            # The image runs as a non-root user that cannot write the Harness workspace.
+                            export HOME=/tmp/levo-home
+                            mkdir -p "$HOME" && cd /tmp
+                            report=/tmp/levo-report.json
+                            log=/tmp/levo-scan.log
+
+                            shadownet login || { echo "Levo login failed"; exit 1; }
+
+                            # The exit code is ignored on purpose: the report decides the result.
+                            if [ "$EXECUTION_MODE" = "levo" ]; then
+                              shadownet remote-scan --target-url "$TARGET_URL" \
+                                --auth-strategy form --login-url "$LOGIN_URL" \
+                                --scan-timeout "$SCAN_TIMEOUT" --output-file "$report" 2>&1 | tee "$log" || true
+                            else
+                              shadownet scan "$TARGET_URL" --send-issues --non-interactive \
+                                --auth form --login-url "$LOGIN_URL" \
+                                --env-id "$LEVOAI_ENV_ID" --timeout "$SCAN_TIMEOUT" \
+                                --output json --output-file "$report" 2>&1 | tee "$log" || true
+                              if grep -q "NOT be reported" "$log"; then
+                                echo "The scan could not be recorded in Levo"
+                                exit 1
+                              fi
+                            fi
+
+                            python - "$report" "$FAIL_SEVERITY" "$EXECUTION_MODE" <<'PY'
+                            import json
+                            import sys
+
+                            path, threshold, mode = sys.argv[1:]
+                            try:
+                                with open(path) as fh:
+                                    report = json.load(fh)
+                                counts = report["findings"]["by_severity"]
+                                status = report["status"]
+                                stop = report.get("stop_summary") or {}
+                            except (OSError, ValueError, KeyError, TypeError) as error:
+                                sys.exit(f"FAIL: no usable report ({type(error).__name__}: {error})")
+
+                            print(f"Scan {report.get('scan_id')}: status={status} findings={counts}")
+                            if status != "completed":
+                                sys.exit(f"FAIL: scan status is {status}")
+                            # A scan that never reached the app finds nothing and would otherwise pass.
+                            if stop.get("outcome") in ("unreachable", "crawl_error", "failed"):
+                                sys.exit(f"FAIL: the scan did not cover the target: {stop.get('message')}")
+                            # A hosted report has no phases; there a failed login fails the scan itself.
+                            if mode == "agent" and (report.get("phase_exit_reasons") or {}).get("auth") != "completed":
+                                sys.exit("FAIL: the scan did not sign in to the application")
+                            if threshold != "none":
+                                order = ["low", "medium", "high", "critical"]
+                                hits = sum(counts.get(s, 0) for s in order[order.index(threshold):])
+                                if hits:
+                                    sys.exit(f"FAIL: {hits} finding(s) at or above {threshold}")
+                            print("PASS")
+                            PY
